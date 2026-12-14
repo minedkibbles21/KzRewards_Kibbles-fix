@@ -2,7 +2,7 @@ name: KzRewards
 version: '2.0.3'
 main: com.kzrewards.KzRewardsPlugin
 api-version: '26.3'
-folia-supported: true
+canvas-supported: true
 author: Kz1eu
 description: Monthly login rewards and referral rewards.
 
@@ -11,7 +11,8 @@ depend:
 
 softdepend:
   - PlaceholderAPI
-  - RallyRefer
+  - KibbelsReferals
+
 
 commands:
   kzrewards:

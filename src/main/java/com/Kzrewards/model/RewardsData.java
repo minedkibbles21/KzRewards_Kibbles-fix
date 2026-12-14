@@ -2,19 +2,18 @@
 package com.kzrewards.model;
 
 import java.time.LocalDate;
-import java.util.HashMap;
-import java.util.HashSet;
 import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
+import java.util.concurrent.ConcurrentHashMap;
 
 public final class RewardsData {
 
-    private final Map<UUID, PlayerData> players = new HashMap<>();
-    private final Set<LocalDate> onlineDates = new HashSet<>();
+    private final Map<UUID, PlayerData> players = new ConcurrentHashMap<>();
+    private final Set<LocalDate> onlineDates = ConcurrentHashMap.newKeySet();
 
-    private LocalDate trackingStartDate;
-    private LocalDate lastProcessedDate;
+    private volatile LocalDate trackingStartDate;
+    private volatile LocalDate lastProcessedDate;
 
     public Map<UUID, PlayerData> getPlayers() {
         return players;

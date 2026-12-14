@@ -26,20 +26,29 @@ public final class KzRewardsPlugin extends JavaPlugin {
     getLogger().info("PlaceholderAPI not found. Placeholders are disabled.");
 }
 
-        // Register the referral milestone listener if RallyRefer is installed.
-        if (getServer().getPluginManager().getPlugin("RallyRefer") != null) {
+        // Register join listener for online-only queued rewards and referral milestone listener.
+        if (dailyPlaytimeRewards.isDataLoaded()) {
+            getServer().getPluginManager().registerEvents(
+                    new PlayerJoinListener(dailyPlaytimeRewards),
+                    this
+            );
+        }
+
+        if (getServer().getPluginManager().getPlugin("KibbelsReferals") != null) {
             if (dailyPlaytimeRewards.isDataLoaded()) {
                 getServer().getPluginManager().registerEvents(
                         new ReferralMilestoneListener(
                                 this,
                                 dailyPlaytimeRewards.getRewardsData(),
-                                dailyPlaytimeRewards.getStorage()
+                                dailyPlaytimeRewards.getStorage(),
+                                dailyPlaytimeRewards.getRewardService(),
+                                dailyPlaytimeRewards::getRewardConfig
                         ),
                         this
                 );
 
                 getLogger().info(
-                        "RallyRefer referral milestone listener registered."
+                        "KibbelsReferals referral milestone listener registered."
                 );
             } else {
                 getLogger().severe(
@@ -49,7 +58,7 @@ public final class KzRewardsPlugin extends JavaPlugin {
             }
         } else {
             getLogger().info(
-                    "RallyRefer is not installed; referral milestone rewards "
+                    "KibbelsReferals is not installed; referral milestone rewards "
                             + "are disabled."
             );
         }
@@ -84,7 +93,7 @@ public final class KzRewardsPlugin extends JavaPlugin {
     }
 
     private void printStartupBanner() {
-        String version = getDescription().getVersion();
+        String version = getPluginMeta().getVersion();
         String server = Bukkit.getName();
 
         String[] banner = {
