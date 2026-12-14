@@ -1,13 +1,19 @@
 
+# KzRewards configuration
+# Multi-day streak rewards and referral milestones are configured in rewards.yml.
+
 login-streak:
   required-active-minutes-per-day: 10
+  # Legacy fallback if rewards.yml has no streak-rewards configured:
   reward-streak-days: 30
 
 referrals:
+  # Legacy fallback if rewards.yml has no referral-rewards configured:
   required-qualified-referrals: 10
   reward-command: "pcrates giveKey seasonal {player} 1"
 
 rewards:
+  # Legacy fallback command if rewards.yml has no streak-rewards configured:
   seasonal-key:
     command: "pcrates giveKey seasonal {player} 1"
 
@@ -18,3 +24,38 @@ notifications:
   referral-reward:
     enabled: true
     message: "&a&lReferral Reward! &7You've received a Seasonal Key for reaching the referral milestone!"
+
+# Supported database types: sqlite, mysql, mariadb, postgresql, clickhouse, mongodb, yaml
+database:
+  active-db: sqlite
+  table-prefix: "kzrewards_"
+  sqlite:
+    file: "kzrewards.db"
+  sql:
+    host: "127.0.0.1"
+    port: 3306
+    database: "kzplugins"
+    username: "root"
+    password: ""
+    use-ssl: false
+    pool-size: 8
+    connection-timeout-ms: 10000
+    properties: {}
+  clickhouse:
+    host: "127.0.0.1"
+    port: 8123
+    database: "kzplugins"
+    username: "default"
+    password: ""
+    use-ssl: false
+    pool-size: 4
+    connection-timeout-ms: 10000
+  mongodb:
+    uri: ""
+    host: "127.0.0.1"
+    port: 27017
+    database: "kzplugins"
+    username: ""
+    password: ""
+    auth-source: "admin"
+    collection-prefix: "kzrewards_"
