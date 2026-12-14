@@ -1,218 +1,448 @@
-
 package com.kzrewards.rewards;
 
 import com.kzrewards.model.PlayerData;
+import com.kzrewards.model.QueuedReward;
+import com.kzrewards.model.RewardDefinition;
 import com.kzrewards.model.RewardsData;
 import com.kzrewards.storage.RewardsStorage;
+import net.kyori.adventure.text.Component;
+import net.kyori.adventure.text.serializer.legacy.LegacyComponentSerializer;
 import org.bukkit.command.ConsoleCommandSender;
+import org.bukkit.entity.Player;
 import org.bukkit.plugin.java.JavaPlugin;
 
 import java.time.LocalDate;
+import java.util.List;
+import java.util.Set;
 import java.util.UUID;
-import org.bukkit.ChatColor;
-import org.bukkit.entity.Player;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.function.BooleanSupplier;
+import java.util.logging.Level;
 
 public final class RewardService {
+
+    private static final long COMMAND_DISPATCH_TIMEOUT_MILLIS = 15_000L;
 
     private final JavaPlugin plugin;
     private final RewardsStorage storage;
     private final RewardsData rewardsData;
+    private final BooleanSupplier runningCheck;
+    private final Set<String> deliveringClaims = ConcurrentHashMap.newKeySet();
 
     public RewardService(
             JavaPlugin plugin,
             RewardsStorage storage,
-            RewardsData rewardsData
+            RewardsData rewardsData,
+            BooleanSupplier runningCheck
     ) {
         this.plugin = plugin;
         this.storage = storage;
         this.rewardsData = rewardsData;
+        this.runningCheck = runningCheck;
     }
 
-    /**
-     * Attempts to dispatch a reward for a qualified player.
-     *
-     * A claim is persisted before dispatch. If dispatch may have occurred,
-     * the claim is not automatically retried.
-     *
-     * @return true if the command was accepted by the dispatcher;
-     *         false if dispatch did not occur or needs manual review.
-     */
     public boolean attemptReward(
             UUID uuid,
             PlayerData player,
-            LocalDate date
+            LocalDate date,
+            RewardDefinition reward,
+            int cycleDays,
+            boolean resetAfterCycle
     ) {
-        // An existing attempted claim is ambiguous. Never retry it.
-        if (player.getPendingRewardId() != null
-                && player.isRewardAttempted()) {
-            plugin.getLogger().severe(
-                    "Reward claim " + player.getPendingRewardId()
-                            + " for " + player.getName()
-                            + " requires manual review. Not retrying."
+        String playerName;
+        int currentStreak;
+        List<String> commands;
+        String claimId = uuid + ":" + date + ":day" + reward.milestone();
+
+        synchronized (player) {
+            if (player.getPendingRewardId() != null && player.isRewardAttempted()) {
+                plugin.getLogger().severe(
+                        "Reward claim " + player.getPendingRewardId()
+                                + " for " + player.getName()
+                                + " requires manual review. Not retrying."
+                );
+                return false;
+            }
+
+            playerName = player.getName();
+            currentStreak = player.getCurrentStreak();
+            commands = reward.renderCommands(uuid, playerName, currentStreak, false);
+
+            if (commands.isEmpty()) {
+                plugin.getLogger().warning(
+                        "No commands configured for streak day " + reward.milestone()
+                                + " (" + reward.name() + ")."
+                );
+                player.markStreakMilestoneClaimed(reward.milestone());
+                if (resetAfterCycle && currentStreak >= cycleDays) {
+                    player.setCurrentStreak(0);
+                    player.clearClaimedStreakMilestones();
+                }
+                storage.save(rewardsData);
+                return true;
+            }
+
+            String defaultMsg = plugin.getConfig().getString(
+                    "notifications.streak-reward.message",
+                    "&6&lStreak Reward! &7You've received &e1 Seasonal Key!"
             );
-            return false;
+            String renderedMsg = reward.renderMessage(uuid, playerName, currentStreak, false, defaultMsg);
+            String renderedBroadcast = reward.renderBroadcast(uuid, playerName, currentStreak, false);
+
+            if (reward.requireOnline() && !isPlayerOnline(uuid)) {
+                player.addQueuedReward(new QueuedReward(
+                        claimId,
+                        "streak",
+                        reward.milestone(),
+                        reward.name(),
+                        commands,
+                        renderedMsg,
+                        renderedBroadcast,
+                        reward.countAsSeasonalKey(),
+                        System.currentTimeMillis()
+                ));
+                player.markStreakMilestoneClaimed(reward.milestone());
+                if (resetAfterCycle && currentStreak >= cycleDays) {
+                    player.setCurrentStreak(0);
+                    player.clearClaimedStreakMilestones();
+                }
+                if (!storage.save(rewardsData)) {
+                    plugin.getLogger().severe(
+                            "Could not save queued streak reward for " + playerName + "."
+                    );
+                    return false;
+                }
+                plugin.getLogger().info(
+                        "Queued online-only Day " + reward.milestone()
+                                + " reward for " + playerName + " until next login."
+                );
+                return true;
+            }
+
+            if (player.getPendingRewardId() == null) {
+                player.setPendingRewardId(claimId);
+            }
+            player.setRewardAttempted(true);
         }
-
-        if (player.getPendingRewardId() == null) {
-            player.setPendingRewardId(uuid + ":" + date);
-        }
-
-        String rewardCommand = plugin.getConfig().getString(
-                "rewards.seasonal-key.command",
-                "pcrates giveKey seasonal {player} 1"
-        );
-
-        if (rewardCommand == null || rewardCommand.isBlank()) {
-            plugin.getLogger().severe(
-                    "Reward command is empty. No reward was dispatched for "
-                            + player.getName() + "."
-            );
-            return false;
-        }
-
-        rewardCommand = rewardCommand.replace(
-                "{player}",
-                player.getName()
-        );
-
-        // Persist the attempted state before dispatching.
-        player.setRewardAttempted(true);
 
         if (!storage.save(rewardsData)) {
-            // The command has not been dispatched by this invocation.
-            player.setRewardAttempted(false);
-
+            synchronized (player) {
+                player.setRewardAttempted(false);
+            }
             plugin.getLogger().severe(
                     "Could not persist the reward attempt for "
-                            + player.getName()
-                            + ". The command was not dispatched."
+                            + playerName + ". The command was not dispatched."
             );
             return false;
         }
 
-        boolean dispatched;
-
-        try {
-            ConsoleCommandSender console =
-                    plugin.getServer().getConsoleSender();
-
-            dispatched = plugin.getServer().dispatchCommand(
-                    console,
-                    rewardCommand
-            );
-        } catch (RuntimeException exception) {
-            // Dispatch may have begun before the exception occurred.
-            // Preserve the attempted claim to prevent a duplicate.
-            plugin.getLogger().severe(
-                    "An exception occurred while dispatching the reward for "
-                            + player.getName()
-                            + ". Claim " + player.getPendingRewardId()
-                            + " requires manual review. Not retrying."
-            );
-
-            plugin.getLogger().severe(
-                    "Reward dispatch exception: " + exception.getMessage()
-            );
-
-            return false;
-        }
-
+        boolean dispatched = dispatchCommandsSafely(uuid, player, playerName, commands);
         if (!dispatched) {
-            // Keep the attempted claim for manual review. Do not retry
-            // automatically because the provider's result may be ambiguous.
-            plugin.getLogger().severe(
-                    "The reward command returned false for "
-                            + player.getName()
-                            + ". Claim " + player.getPendingRewardId()
-                            + " requires manual review."
-            );
             return false;
         }
 
-         /*
-         * The dispatcher accepted the command.
-         * Record the seasonal key and reset the streak.
-         */
-        notifyStreakReward(uuid);
-        player.setStreakSeasonalKeys(
-                player.getStreakSeasonalKeys() + 1
+        String defaultMsg = plugin.getConfig().getString(
+                "notifications.streak-reward.message",
+                "&6&lStreak Reward! &7You've received &e1 Seasonal Key!"
         );
+        String msg = reward.renderMessage(uuid, playerName, currentStreak, false, defaultMsg);
+        String broadcast = reward.renderBroadcast(uuid, playerName, currentStreak, false);
 
-        player.setCurrentStreak(0);
+        notifyPlayer(uuid, "notifications.streak-reward.enabled", msg);
+        broadcastMessage(broadcast);
+
+        synchronized (player) {
+            if (reward.countAsSeasonalKey()) {
+                player.setStreakSeasonalKeys(player.getStreakSeasonalKeys() + 1);
+            }
+            player.markStreakMilestoneClaimed(reward.milestone());
+            if (resetAfterCycle && player.getCurrentStreak() >= cycleDays) {
+                player.setCurrentStreak(0);
+                player.clearClaimedStreakMilestones();
+            }
+        }
 
         if (!storage.save(rewardsData)) {
-            // Keep pendingRewardId and rewardAttempted=true in memory.
-            // A later save must not erase the record of this uncertain claim.
             plugin.getLogger().severe(
-                    "The reward command was accepted for "
-                            + player.getName()
+                    "The reward command was accepted for " + playerName
                             + ", but the updated streak could not be saved. "
                             + "The pending claim has been retained for review."
             );
             return true;
         }
 
-        /*
-         * The reset and attempted claim are now durable. Clear the claim
-         * in a separate save. If that save fails, the previous persisted
-         * file still contains the attempted claim.
-         */
-        String completedRewardId = player.getPendingRewardId();
-
-        player.setPendingRewardId(null);
-        player.setRewardAttempted(false);
+        String completedRewardId;
+        synchronized (player) {
+            completedRewardId = player.getPendingRewardId();
+            player.setPendingRewardId(null);
+            player.setRewardAttempted(false);
+        }
 
         if (!storage.save(rewardsData)) {
-            // Restore the manual-review record in memory as well.
-            player.setPendingRewardId(completedRewardId);
-            player.setRewardAttempted(true);
-
+            synchronized (player) {
+                player.setPendingRewardId(completedRewardId);
+                player.setRewardAttempted(true);
+            }
             plugin.getLogger().severe(
-                    "The reward command was accepted for "
-                            + player.getName()
+                    "The reward command was accepted for " + playerName
                             + ", but clearing claim " + completedRewardId
-                            + " could not be saved. The claim remains pending "
-                            + "for manual review. It will not be retried."
+                            + " could not be saved. The claim remains pending for manual review."
             );
             return true;
         }
 
         plugin.getLogger().info(
-                "The reward command was accepted for "
-                        + player.getName() + " on " + date
-                        + ". The streak reset was saved."
+                "Day " + reward.milestone() + " reward (" + reward.name()
+                        + ") accepted for " + playerName + " on " + date + "."
         );
-
         return true;
     }
 
-    private void notifyStreakReward(UUID uuid) {
+    public void deliverQueuedRewards(Player player) {
+        UUID uuid = player.getUniqueId();
+        PlayerData data = rewardsData.getPlayers().get(uuid);
+        if (data == null) {
+            return;
+        }
 
-    if (!plugin.getConfig().getBoolean("notifications.streak-reward.enabled", true)) {
-        return;
+        List<QueuedReward> pending = data.getQueuedRewards();
+        if (pending.isEmpty()) {
+            return;
+        }
+
+        String playerName = player.getName();
+        plugin.getServer().getAsyncScheduler().runNow(plugin, task -> {
+            if (!runningCheck.getAsBoolean()) {
+                return;
+            }
+
+            boolean changed = false;
+            for (QueuedReward queued : pending) {
+                if (!runningCheck.getAsBoolean() || !isPlayerOnline(uuid)) {
+                    break;
+                }
+                if (!deliveringClaims.add(queued.claimId())) {
+                    continue;
+                }
+
+                try {
+                    boolean ok = true;
+                    for (String cmd : queued.commands()) {
+                        String rendered = cmd.replace("{player}", playerName);
+                        AtomicBoolean started = new AtomicBoolean(false);
+                        try {
+                            if (!dispatchConsoleCommand(rendered, started)) {
+                                ok = false;
+                                plugin.getLogger().severe(
+                                        "Queued reward command returned false for " + playerName + ": " + rendered
+                                );
+                                break;
+                            }
+                        } catch (RuntimeException exception) {
+                            ok = false;
+                            plugin.getLogger().log(
+                                    Level.SEVERE,
+                                    "Failed dispatching queued reward " + queued.claimId() + " for " + playerName,
+                                    exception
+                            );
+                            break;
+                        }
+                    }
+
+                    if (ok) {
+                        synchronized (data) {
+                            data.removeQueuedReward(queued.claimId());
+                            if (queued.countAsSeasonalKey()) {
+                                if (queued.isReferral()) {
+                                    data.setReferralSeasonalKeys(data.getReferralSeasonalKeys() + 1);
+                                } else {
+                                    data.setStreakSeasonalKeys(data.getStreakSeasonalKeys() + 1);
+                                }
+                            }
+                        }
+                        changed = true;
+
+                        String notifyKey = queued.isReferral()
+                                ? "notifications.referral-reward.enabled"
+                                : "notifications.streak-reward.enabled";
+                        notifyPlayer(uuid, notifyKey, queued.message());
+                        broadcastMessage(queued.broadcast());
+                    }
+                } finally {
+                    deliveringClaims.remove(queued.claimId());
+                }
+            }
+
+            if (changed) {
+                storage.save(rewardsData);
+            }
+        });
     }
 
-    String message = plugin.getConfig().getString(
-            "notifications.streak-reward.message",
-            "&6&lStreak Reward! &7You've received &e1 Seasonal Key!"
-    );
+    public boolean dispatchCommandsSafely(
+            UUID uuid,
+            PlayerData player,
+            String playerName,
+            List<String> commands
+    ) {
+        for (String command : commands) {
+            AtomicBoolean dispatchStarted = new AtomicBoolean(false);
+            boolean dispatched;
+            try {
+                dispatched = dispatchConsoleCommand(command, dispatchStarted);
+            } catch (RuntimeException exception) {
+                if (!dispatchStarted.get()) {
+                    synchronized (player) {
+                        player.setRewardAttempted(false);
+                    }
+                    storage.save(rewardsData);
 
-    if (message == null || message.isBlank()) {
-        return;
+                    plugin.getLogger().warning(
+                            "Cancelled reward dispatch for " + playerName
+                                    + " before execution: " + exception.getMessage()
+                    );
+                    return false;
+                }
+
+                plugin.getLogger().severe(
+                        "An exception occurred while dispatching the reward for "
+                                + playerName + ". Claim " + player.getPendingRewardId()
+                                + " requires manual review. Not retrying."
+                );
+                plugin.getLogger().severe("Reward dispatch exception: " + exception.getMessage());
+                return false;
+            }
+
+            if (!dispatched) {
+                plugin.getLogger().severe(
+                        "The reward command returned false for " + playerName
+                                + ". Claim " + player.getPendingRewardId()
+                                + " requires manual review."
+                );
+                return false;
+            }
+        }
+        return true;
     }
 
-    Player player = plugin.getServer().getPlayer(uuid);
+    public boolean dispatchConsoleCommand(String command, AtomicBoolean dispatchStarted) {
+        if (plugin.getServer().isGlobalTickThread()) {
+            dispatchStarted.set(true);
+            ConsoleCommandSender console = plugin.getServer().getConsoleSender();
+            return plugin.getServer().dispatchCommand(console, command);
+        }
 
-    if (player == null || !player.isOnline()) {
-        return;
+        CompletableFuture<Boolean> future = new CompletableFuture<>();
+
+        plugin.getServer().getGlobalRegionScheduler().execute(plugin, () -> {
+            if (!dispatchStarted.compareAndSet(false, true)) {
+                return;
+            }
+
+            try {
+                ConsoleCommandSender console = plugin.getServer().getConsoleSender();
+                future.complete(plugin.getServer().dispatchCommand(console, command));
+            } catch (RuntimeException exception) {
+                future.completeExceptionally(exception);
+            }
+        });
+
+        long deadlineNanos = System.nanoTime()
+                + TimeUnit.MILLISECONDS.toNanos(COMMAND_DISPATCH_TIMEOUT_MILLIS);
+
+        while (runningCheck.getAsBoolean()) {
+            long remainingMillis = TimeUnit.NANOSECONDS.toMillis(
+                    deadlineNanos - System.nanoTime()
+            );
+
+            if (remainingMillis <= 0L) {
+                dispatchStarted.compareAndSet(false, true);
+                throw new IllegalStateException(
+                        "Timed out waiting for the global region scheduler to dispatch command."
+                );
+            }
+
+            try {
+                return future.get(
+                        Math.min(100L, remainingMillis),
+                        TimeUnit.MILLISECONDS
+                );
+            } catch (TimeoutException ignored) {
+            } catch (InterruptedException exception) {
+                Thread.currentThread().interrupt();
+                dispatchStarted.compareAndSet(false, true);
+                throw new IllegalStateException(
+                        "Interrupted while waiting for command dispatch.",
+                        exception
+                );
+            } catch (ExecutionException exception) {
+                Throwable cause = exception.getCause();
+                if (cause instanceof RuntimeException runtimeException) {
+                    throw runtimeException;
+                }
+                throw new IllegalStateException("Command dispatch failed.", cause);
+            }
+        }
+
+        if (dispatchStarted.compareAndSet(false, true)) {
+            throw new IllegalStateException(
+                    "Server shutdown stopped command dispatch before execution."
+            );
+        }
+
+        throw new IllegalStateException(
+                "Server shutdown stopped command dispatch before completion."
+        );
     }
 
-    String formattedMessage = ChatColor.translateAlternateColorCodes('&', message);
+    public void notifyPlayer(UUID uuid, String configEnabledPath, String message) {
+        if (!plugin.getConfig().getBoolean(configEnabledPath, true)) {
+            return;
+        }
+        if (message == null || message.isBlank()) {
+            return;
+        }
 
-    player.getScheduler().run(
-            plugin,
-            task -> player.sendMessage(formattedMessage),
-            () -> {}
-    );
-}
+        Player player = plugin.getServer().getPlayer(uuid);
+        if (player == null || !player.isOnline()) {
+            return;
+        }
+
+        Component formattedMessage = LegacyComponentSerializer.legacyAmpersand().deserialize(message);
+        player.getScheduler().run(
+                plugin,
+                task -> {
+                    if (player.isOnline()) {
+                        player.sendMessage(formattedMessage);
+                    }
+                },
+                () -> {}
+        );
+    }
+
+    public void broadcastMessage(String broadcast) {
+        if (broadcast == null || broadcast.isBlank()) {
+            return;
+        }
+
+        Component formatted = LegacyComponentSerializer.legacyAmpersand().deserialize(broadcast);
+        if (plugin.getServer().isGlobalTickThread()) {
+            plugin.getServer().broadcast(formatted);
+        } else {
+            plugin.getServer().getGlobalRegionScheduler().execute(
+                    plugin,
+                    () -> plugin.getServer().broadcast(formatted)
+            );
+        }
+    }
+
+    private boolean isPlayerOnline(UUID uuid) {
+        Player player = plugin.getServer().getPlayer(uuid);
+        return player != null && player.isOnline();
+    }
 }

@@ -3,12 +3,15 @@ package com.kzrewards;
 
 import com.kzdaily.KzDailyAPI;
 import com.kzdaily.KzDailyPlugin;
+import com.kzrewards.config.RewardConfig;
 import com.kzrewards.model.PlayerData;
+import com.kzrewards.model.RewardDefinition;
 import com.kzrewards.model.RewardsData;
 import com.kzrewards.rewards.RewardService;
 import com.kzrewards.rewards.StreakProcessor;
 import com.kzrewards.storage.RewardsStorage;
 import io.papermc.paper.threadedregions.scheduler.ScheduledTask;
+import org.bukkit.entity.Player;
 import org.bukkit.plugin.Plugin;
 import org.bukkit.plugin.java.JavaPlugin;
 
@@ -19,6 +22,8 @@ import java.util.Set;
 import java.util.UUID;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.locks.ReentrantLock;
 
 public final class DailyPlaytimeRewards {
 
@@ -29,15 +34,16 @@ public final class DailyPlaytimeRewards {
 
     private final Map<UUID, PlayerData> players;
     private final Set<LocalDate> onlineDates;
+    private final ReentrantLock processingLock = new ReentrantLock();
 
-    private StreakProcessor streakProcessor;
-    private KzDailyAPI dailyAPI;
-    private ZoneId zone;
-    private ScheduledTask processingTask;
-    private boolean dataLoaded;
+    private volatile StreakProcessor streakProcessor;
+    private volatile KzDailyAPI dailyAPI;
+    private volatile ZoneId zone;
+    private volatile ScheduledTask processingTask;
+    private volatile boolean dataLoaded;
+    private volatile RewardConfig rewardConfig;
 
-    private int rewardStreak = 30;
-    private boolean enabled;
+    private volatile boolean enabled;
 
     public DailyPlaytimeRewards(JavaPlugin plugin) {
         this.plugin = plugin;
@@ -50,7 +56,8 @@ public final class DailyPlaytimeRewards {
         this.rewardService = new RewardService(
                 plugin,
                 storage,
-                rewardsData
+                rewardsData,
+                this::isRunning
         );
     }
 
@@ -87,22 +94,17 @@ dataLoaded = true;
             return;
         }
 
-        rewardStreak = Math.max(
-                1,
-                plugin.getConfig().getInt(
-                        "login-streak.reward-streak-days",
-                        30
-                )
-        );
+        rewardConfig = RewardConfig.load(plugin);
 
         streakProcessor = new StreakProcessor(
-        plugin,
-        dailyAPI,
-        rewardsData,
-        storage,
-        rewardService,
-        rewardStreak
-);
+                plugin,
+                dailyAPI,
+                rewardsData,
+                storage,
+                rewardService,
+                this::getRewardConfig,
+                this::isRunning
+        );
 
         LocalDate today = LocalDate.now(zone);
 
@@ -124,49 +126,66 @@ dataLoaded = true;
 
         enabled = true;
 
+        // Process completed dates asynchronously.
         processingTask = plugin.getServer()
-                .getGlobalRegionScheduler()
+                .getAsyncScheduler()
                 .runAtFixedRate(
                         plugin,
-                        task -> {
-                            if (!enabled) {
-                                return;
-                            }
-
-                            try {
-    LocalDate currentDate = LocalDate.now(zone);
-    onlineDates.add(currentDate);
-
-    processCompletedDates();
-
-    if (!saveData()) {
-        plugin.getLogger().severe(
-                "Could not save streak data during scheduled processing."
-        );
-    }
-} catch (RuntimeException exception) {
-    plugin.getLogger().severe(
-            "Streak processing failed. The global checkpoint "
-                    + "must not advance for an incomplete date."
-    );
-
-    plugin.getLogger().log(
-            java.util.logging.Level.SEVERE,
-            "Streak processing exception",
-            exception
-    );
-}
-                        },
-                        1200L,
-                        1200L
+                        task -> runScheduledProcessing(),
+                        60L,
+                        60L,
+                        TimeUnit.SECONDS
                 );
 
         plugin.getLogger().info(
                 "Login streaks enabled. Daily requirement: "
                         + dailyAPI.getRequiredDailySeconds()
-                        + " seconds; reward streak: "
-                        + rewardStreak + " days."
+                        + " seconds; cycle target: "
+                        + getRewardTarget() + " days ("
+                        + rewardConfig.getStreakRewards().size() + " milestone(s)); storage: "
+                        + storage.getStorageType() + "."
         );
+    }
+
+    private void runScheduledProcessing() {
+        if (!enabled || !plugin.isEnabled()) {
+            return;
+        }
+
+        if (!processingLock.tryLock()) {
+            return;
+        }
+
+        try {
+            if (!enabled || !plugin.isEnabled()) {
+                return;
+            }
+
+            LocalDate currentDate = LocalDate.now(zone);
+            boolean dateAdded = onlineDates.add(currentDate);
+            boolean checkpointSaved = processCompletedDates();
+
+            if (dateAdded && !checkpointSaved) {
+                if (!saveData()) {
+                    plugin.getLogger().severe(
+                            "Could not save streak data during scheduled processing."
+                    );
+                }
+            }
+        } catch (RuntimeException exception) {
+            plugin.getLogger().severe(
+                    "Streak processing failed. The global checkpoint "
+                            + "must not advance for an incomplete date."
+            );
+
+            plugin.getLogger().log(
+                    java.util.logging.Level.SEVERE,
+                    "Streak processing exception",
+                    exception
+            );
+        } finally {
+            processingLock.unlock();
+        }
     }
 
     public void shutdown() {
@@ -177,11 +196,79 @@ dataLoaded = true;
             processingTask = null;
         }
 
-        if (zone != null) {
-            onlineDates.add(LocalDate.now(zone));
+        boolean locked = false;
+        try {
+            locked = processingLock.tryLock(2L, TimeUnit.SECONDS);
+        } catch (InterruptedException exception) {
+            Thread.currentThread().interrupt();
         }
 
-        saveData();
+        try {
+            if (zone != null) {
+                onlineDates.add(LocalDate.now(zone));
+            }
+
+            saveData();
+            storage.close();
+        } finally {
+            if (locked) {
+                processingLock.unlock();
+            }
+        }
+    }
+
+    public void reload() {
+        plugin.reloadConfig();
+        rewardConfig = RewardConfig.load(plugin);
+    }
+
+    public RewardConfig getRewardConfig() {
+        if (rewardConfig == null) {
+            rewardConfig = RewardConfig.load(plugin);
+        }
+        return rewardConfig;
+    }
+
+    public RewardService getRewardService() {
+        return rewardService;
+    }
+
+    public void deliverQueuedRewards(Player player) {
+        if (dataLoaded && isRunning()) {
+            rewardService.deliverQueuedRewards(player);
+        }
+    }
+
+    public int getQueuedRewardCount(UUID uuid) {
+        PlayerData player = players.get(uuid);
+        return player == null ? 0 : player.getQueuedRewards().size();
+    }
+
+    public Set<Integer> getClaimedStreakMilestones(UUID uuid) {
+        PlayerData player = players.get(uuid);
+        return player == null ? Set.of() : player.getClaimedStreakMilestones();
+    }
+
+    public Set<Integer> getClaimedReferralMilestones(UUID uuid) {
+        PlayerData player = players.get(uuid);
+        return player == null ? Set.of() : player.getClaimedReferralMilestones();
+    }
+
+    public RewardDefinition getNextStreakReward(UUID uuid) {
+        int streak = getCurrentStreakIncludingToday(uuid);
+        Set<Integer> claimed = getClaimedStreakMilestones(uuid);
+        return getRewardConfig().getNextStreakReward(streak, claimed);
+    }
+
+    public long getDailyRequirementSeconds() {
+        if (dailyAPI != null) {
+            return dailyAPI.getRequiredDailySeconds();
+        }
+        return Math.max(1L, plugin.getConfig().getLong("login-streak.required-active-minutes-per-day", 10L)) * 60L;
+    }
+
+    public boolean isRunning() {
+        return enabled && plugin.isEnabled();
     }
 
     public int getCurrentStreak(UUID uuid) {
@@ -210,7 +297,7 @@ public int getReferralSeasonalKeys(UUID uuid) {
     }
 
     public int getRewardTarget() {
-        return rewardStreak;
+        return getRewardConfig().getCycleDays();
     }
 
     public String getPlayerName(UUID uuid) {
@@ -227,11 +314,12 @@ public int getReferralSeasonalKeys(UUID uuid) {
         return apiName == null ? "Unknown" : apiName;
     }
 
-    private void processCompletedDates() {
+    private boolean processCompletedDates() {
         if (!enabled || dailyAPI == null || zone == null) {
-            return;
+            return false;
         }
 
+        boolean savedAny = false;
         LocalDate yesterday = LocalDate.now(zone).minusDays(1);
 
         if (rewardsData.getLastProcessedDate() == null) {
@@ -242,7 +330,7 @@ public int getReferralSeasonalKeys(UUID uuid) {
                         "Tracking start date is missing. "
                                 + "Cannot process completed dates."
                 );
-                return;
+                return false;
             }
 
             rewardsData.setLastProcessedDate(
@@ -253,8 +341,10 @@ public int getReferralSeasonalKeys(UUID uuid) {
                 plugin.getLogger().severe(
                         "Could not save the initial processing checkpoint."
                 );
-                return;
+                return false;
             }
+
+            savedAny = true;
         }
 
         LocalDate lastProcessed =
@@ -263,6 +353,10 @@ public int getReferralSeasonalKeys(UUID uuid) {
         for (LocalDate date = lastProcessed.plusDays(1);
              !date.isAfter(yesterday);
              date = date.plusDays(1)) {
+
+            if (!enabled || !plugin.isEnabled()) {
+                return savedAny;
+            }
 
             if (!onlineDates.contains(date)) {
                 // The server was fully offline on this date.
@@ -277,54 +371,56 @@ public int getReferralSeasonalKeys(UUID uuid) {
                             "Could not save the checkpoint for offline date "
                                     + date + ". Processing paused."
                     );
-                    return;
+                    return savedAny;
                 }
 
+                savedAny = true;
                 plugin.getLogger().info(
                         "Preserving streaks for fully offline date " + date
                 );
                 continue;
             }
 
-            /*
-             * StreakProcessor currently mutates player data in memory.
-             * The date checkpoint is committed only if the resulting state
-             * can be saved. A later step will make this transaction safer
-             * by rolling back player changes if saving fails.
-             */
             try {
-    processDateForPlayers(date);
-} catch (RuntimeException exception) {
-    plugin.getLogger().log(
-            java.util.logging.Level.SEVERE,
-            "Could not finish processing " + date
-                    + ". The global checkpoint was not advanced.",
-            exception
-    );
-    return;
-}
+                if (!processDateForPlayers(date)) {
+                    return savedAny;
+                }
+            } catch (RuntimeException exception) {
+                plugin.getLogger().log(
+                        java.util.logging.Level.SEVERE,
+                        "Could not finish processing " + date
+                                + ". The global checkpoint was not advanced.",
+                        exception
+                );
+                return savedAny;
+            }
 
-LocalDate previousCheckpoint =
-        rewardsData.getLastProcessedDate();
+            LocalDate previousCheckpoint =
+                    rewardsData.getLastProcessedDate();
 
-rewardsData.setLastProcessedDate(date);
+            rewardsData.setLastProcessedDate(date);
 
-if (!saveData()) {
-    rewardsData.setLastProcessedDate(previousCheckpoint);
+            if (!saveData()) {
+                rewardsData.setLastProcessedDate(previousCheckpoint);
 
-    plugin.getLogger().severe(
-            "Could not save the checkpoint for " + date
-                    + ". Processing paused."
-    );
-    return;
-}
+                plugin.getLogger().severe(
+                        "Could not save the checkpoint for " + date
+                                + ". Processing paused."
+                );
+                return savedAny;
+            }
+
+            savedAny = true;
         }
+
+        return savedAny;
     }
 
-    private void processDateForPlayers(LocalDate date) {
+    private boolean processDateForPlayers(LocalDate date) {
         if (streakProcessor != null) {
-            streakProcessor.processDate(date);
+            return streakProcessor.processDate(date);
         }
+        return true;
     }
 
     private boolean loadData() {
@@ -405,23 +501,23 @@ public RewardsStorage getStorage() {
     }
 
     public List<PendingClaim> getPendingClaims() {
-    List<PendingClaim> pendingClaims = new ArrayList<>();
+        List<PendingClaim> pendingClaims = new ArrayList<>();
 
-    for (Map.Entry<UUID, PlayerData> entry : players.entrySet()) {
-        PlayerData player = entry.getValue();
+        for (Map.Entry<UUID, PlayerData> entry : players.entrySet()) {
+            PlayerData.Snapshot snapshot = entry.getValue().snapshot();
 
-        if (player.getPendingRewardId() != null) {
-            pendingClaims.add(new PendingClaim(
-                    entry.getKey(),
-                    getPlayerName(entry.getKey()),
-                    player.getPendingRewardId(),
-                    player.isRewardAttempted()
-            ));
+            if (snapshot.pendingRewardId() != null) {
+                pendingClaims.add(new PendingClaim(
+                        entry.getKey(),
+                        getPlayerName(entry.getKey()),
+                        snapshot.pendingRewardId(),
+                        snapshot.rewardAttempted()
+                ));
+            }
         }
-    }
 
-    return List.copyOf(pendingClaims);
-}
+        return List.copyOf(pendingClaims);
+    }
 
 public static final class PendingClaim {
     private final UUID uuid;
