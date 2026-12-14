@@ -39,6 +39,7 @@ dependencies {
     compileOnly 'org.mariadb.jdbc:mariadb-java-client:4.0.0'
     compileOnly 'org.postgresql:postgresql:42.7.15'
     compileOnly 'com.clickhouse:clickhouse-jdbc:0.11.3'
+    compileOnly 'org.mongodb:mongodb-driver-sync:5.17.0'
     compileOnly fileTree('../KzDaily_Kibbles-fix/build/libs') { include '*.jar' }
     compileOnly fileTree('../KibbelsReferals/build/libs') { include '*.jar' }
 }
