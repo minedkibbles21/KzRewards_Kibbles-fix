@@ -1,0 +1,78 @@
+# KzRewards - Multi-day Streak & Referral Rewards Configuration
+#
+# Placeholders supported in commands, messages, and broadcasts:
+#   {player}    - Player's username
+#   {uuid}      - Player's UUID
+#   {streak}    - Player's current streak count
+#   {day}       - Streak milestone day number
+#   {referrals} - Qualified referral count
+#   {reward}    - Reward display name
+
+streak-rewards:
+  # Reset streak to 0 once a player reaches the cycle target.
+  reset-after-cycle: true
+  # 0 uses the highest configured day under 'days' (e.g., 30).
+  cycle-days: 0
+
+  days:
+    "1":
+      name: "Day 1 Starter"
+      commands:
+        - "give {player} bread 4"
+      message: "&a&lDay 1 Reward! &7Thanks for playing today!"
+      require-online: true
+      count-as-seasonal-key: false
+    "3":
+      name: "3-Day Streak"
+      commands:
+        - "give {player} diamond 2"
+      message: "&b&l3-Day Streak! &7You received &b2 Diamonds&7!"
+      require-online: true
+      count-as-seasonal-key: false
+    "7":
+      name: "Weekly Streak"
+      commands:
+        - "give {player} emerald 4"
+      message: "&e&l7-Day Streak! &7You received &a4 Emeralds&7!"
+      require-online: true
+      count-as-seasonal-key: false
+    "14":
+      name: "Two-Week Streak"
+      commands:
+        - "give {player} golden_apple 2"
+      message: "&6&l14-Day Streak! &7You received &62 Golden Apples&7!"
+      require-online: true
+      count-as-seasonal-key: false
+    "30":
+      name: "Monthly Seasonal Key"
+      commands:
+        - "pcrates giveKey seasonal {player} 1"
+      message: "&6&lStreak Reward! &7You've received &e1 Seasonal Key &7for completing your 30-day streak!"
+      broadcast: ""
+      require-online: false
+      count-as-seasonal-key: true
+
+referral-rewards:
+  milestones:
+    "1":
+      name: "First Referral"
+      commands:
+        - "give {player} diamond 2"
+      message: "&a&lReferral Milestone! &7You received &b2 Diamonds &7for your first qualified referral!"
+      require-online: true
+      count-as-seasonal-key: false
+    "5":
+      name: "5 Qualified Referrals"
+      commands:
+        - "give {player} diamond_block 1"
+      message: "&a&lReferral Milestone! &7You reached &b5 &7qualified referrals!"
+      require-online: true
+      count-as-seasonal-key: false
+    "10":
+      name: "Referral Seasonal Key"
+      commands:
+        - "pcrates giveKey seasonal {player} 1"
+      message: "&a&lReferral Reward! &7You've received a Seasonal Key for reaching 10 qualified referrals!"
+      broadcast: ""
+      require-online: false
+      count-as-seasonal-key: true
