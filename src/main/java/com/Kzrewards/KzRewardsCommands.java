@@ -1,8 +1,11 @@
 
 package com.kzrewards;
 
+import com.kibbelsreferals.KibbelsReferalsPlugin;
 import com.kzdaily.KzDailyAPI;
 import com.kzdaily.KzDailyPlugin;
+import com.kzrewards.config.RewardConfig;
+import com.kzrewards.model.RewardDefinition;
 import org.bukkit.Bukkit;
 import org.bukkit.command.Command;
 import org.bukkit.command.CommandSender;
@@ -15,6 +18,7 @@ import java.time.format.DateTimeParseException;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;
+import java.util.Set;
 import java.util.UUID;
 
 public final class KzRewardsCommands implements TabExecutor {
@@ -63,8 +67,17 @@ public final class KzRewardsCommands implements TabExecutor {
             case "streak":
                 return handleStreak(sender, args);
 
+            case "rewards":
+                return handleRewards(sender);
+
+            case "claim":
+                return handleClaim(sender);
+
             case "refer":
-                return handleRefer(sender, args);    
+                return handleRefer(sender, args);
+
+            case "reload":
+                return handleReload(sender);
 
             case "debugtime":
                 return handleDebugTime(sender, args);
@@ -93,11 +106,16 @@ public final class KzRewardsCommands implements TabExecutor {
         sender.sendMessage("§b/kzrewards version §7- Show plugin version");
         sender.sendMessage("§b/kzrewards status §7- Show reward system status");
         sender.sendMessage("§b/kzrewards streak §7- View your streak");
+        sender.sendMessage("§b/kzrewards rewards §7- View configured streak & referral milestones");
+        sender.sendMessage("§b/kzrewards claim §7- Claim queued online rewards");
         sender.sendMessage("§b/kzrewards refer [player] §7- View qualified referrals");
 
         if (sender.hasPermission(ADMIN_PERMISSION)) {
             sender.sendMessage(
                     "§b/kzrewards streak <player> §7- Inspect an online player's streak"
+            );
+            sender.sendMessage(
+                    "§b/kzrewards reload §7- Reload config.yml and rewards.yml"
             );
             sender.sendMessage(
                     "§b/kzrewards debugtime <player> <yyyy-mm-dd>"
@@ -119,27 +137,26 @@ public final class KzRewardsCommands implements TabExecutor {
     // --------------------------------------------------
 
     private boolean handleInfo(CommandSender sender) {
+        RewardConfig rewardConfig = dailyPlaytimeRewards.getRewardConfig();
+
         sender.sendMessage("§8§m--------------------------------");
         sender.sendMessage("§b§lKzRewards §7» §fPlugin Information");
         sender.sendMessage("");
-        sender.sendMessage("§7Purpose: §fDaily playtime streak rewards");
+        sender.sendMessage("§7Purpose: §fMulti-day playtime streak & referral rewards");
         sender.sendMessage(
                 "§7Daily requirement: §b"
                         + getDailyRequirementMinutes() + " minutes"
         );
         sender.sendMessage(
-                "§7Reward target: §b"
-                        + dailyPlaytimeRewards.getRewardTarget()
-                        + " qualifying days"
+                "§7Cycle target: §b"
+                        + rewardConfig.getCycleDays()
+                        + " days §7(" + rewardConfig.getStreakRewards().size() + " streak milestones)"
+        );
+        sender.sendMessage(
+                "§7Referral milestones: §b" + rewardConfig.getReferralRewards().size()
         );
         sender.sendMessage("§7Playtime provider: §fKzDaily");
-
-        String rewardCommand = plugin.getConfig().getString(
-                "rewards.seasonal-key.command",
-                "Not configured"
-        );
-
-        sender.sendMessage("§7Reward command: §f" + rewardCommand);
+        sender.sendMessage("§7Storage backend: §f" + dailyPlaytimeRewards.getStorage().getStorageType());
         sender.sendMessage("§8§m--------------------------------");
         return true;
     }
@@ -151,7 +168,7 @@ public final class KzRewardsCommands implements TabExecutor {
     private boolean handleVersion(CommandSender sender) {
         sender.sendMessage(
                 "§bKzRewards §7version §f"
-                        + plugin.getDescription().getVersion()
+                        + plugin.getPluginMeta().getVersion()
         );
         sender.sendMessage(
                 "§7Server platform: §f" + Bukkit.getName()
@@ -164,6 +181,8 @@ public final class KzRewardsCommands implements TabExecutor {
     // --------------------------------------------------
 
     private boolean handleStatus(CommandSender sender) {
+        RewardConfig rewardConfig = dailyPlaytimeRewards.getRewardConfig();
+
         sender.sendMessage("§8§m--------------------------------");
         sender.sendMessage("§b§lKzRewards §7» §fSystem Status");
         sender.sendMessage("§7Status: §aEnabled");
@@ -173,9 +192,15 @@ public final class KzRewardsCommands implements TabExecutor {
                         + " minutes of eligible active playtime"
         );
         sender.sendMessage(
-                "§7Streak reward: §b"
-                        + dailyPlaytimeRewards.getRewardTarget()
-                        + " consecutive qualifying days"
+                "§7Streak cycle: §b"
+                        + rewardConfig.getCycleDays()
+                        + " days §7(reset after cycle: §f"
+                        + (rewardConfig.isResetAfterCycle() ? "Yes" : "No") + "§7)"
+        );
+        sender.sendMessage(
+                "§7Configured milestones: §b"
+                        + rewardConfig.getStreakRewards().size() + " streak§7, §b"
+                        + rewardConfig.getReferralRewards().size() + " referral"
         );
         sender.sendMessage("§8§m--------------------------------");
         return true;
@@ -249,138 +274,274 @@ public final class KzRewardsCommands implements TabExecutor {
                         ? "No qualifying day recorded"
                         : lastQualified)
         );
-        sender.sendMessage(
-                "§7Next reward in: §e"
-                        + Math.max(0, targetDays - currentStreak)
-                        + " §7qualifying day(s)"
-        );
+        RewardDefinition nextReward = dailyPlaytimeRewards.getNextStreakReward(uuid);
+        if (nextReward != null) {
+            int remaining = Math.max(0, nextReward.milestone() - currentStreak);
+            sender.sendMessage(
+                    "§7Next reward: §eDay " + nextReward.milestone()
+                            + " §7(" + nextReward.name() + ") in §e"
+                            + remaining + " §7qualifying day(s)"
+            );
+        }
+
+        int queued = dailyPlaytimeRewards.getQueuedRewardCount(uuid);
+        if (queued > 0) {
+            sender.sendMessage(
+                    "§7Queued rewards: §a" + queued + " §7(run §f/kzrewards claim§7)"
+            );
+        }
         sender.sendMessage("§8§m--------------------------------");
         return true;
     }
-    // --------------------------------------------------
-// REFERRALS
-// --------------------------------------------------
 
-private boolean handleRefer(CommandSender sender, String[] args) {
-    if (args.length > 2) {
-        sender.sendMessage("§cUsage: /kzrewards refer [player]");
+    private boolean handleRewards(CommandSender sender) {
+        RewardConfig rewardConfig = dailyPlaytimeRewards.getRewardConfig();
+        UUID uuid = sender instanceof Player player ? player.getUniqueId() : null;
+        int streak = uuid == null ? 0 : dailyPlaytimeRewards.getCurrentStreakIncludingToday(uuid);
+        Set<Integer> claimedStreak = uuid == null
+                ? Set.of()
+                : dailyPlaytimeRewards.getClaimedStreakMilestones(uuid);
+
+        sender.sendMessage("§8§m--------------------------------");
+        sender.sendMessage("§b§lKzRewards §7» §fStreak Milestones");
+
+        if (rewardConfig.getStreakRewards().isEmpty()) {
+            sender.sendMessage("§7No streak rewards configured.");
+        } else {
+            for (RewardDefinition def : rewardConfig.getStreakRewards().values()) {
+                String tag;
+                if (uuid == null) {
+                    tag = "§7•";
+                } else if (claimedStreak.contains(def.milestone())) {
+                    tag = "§a[Claimed]";
+                } else if (streak >= def.milestone()) {
+                    tag = "§e[Unlocked]";
+                } else {
+                    tag = "§7[Day " + def.milestone() + "]";
+                }
+                sender.sendMessage(
+                        tag + " §bDay " + def.milestone() + " §7- §f" + def.name()
+                );
+            }
+        }
+
+        if (!rewardConfig.getReferralRewards().isEmpty()) {
+            sender.sendMessage("");
+            sender.sendMessage("§b§lReferral Milestones");
+            Set<Integer> claimedRef = uuid == null
+                    ? Set.of()
+                    : dailyPlaytimeRewards.getClaimedReferralMilestones(uuid);
+            for (RewardDefinition def : rewardConfig.getReferralRewards().values()) {
+                String tag = uuid == null
+                        ? "§7•"
+                        : (claimedRef.contains(def.milestone()) ? "§a[Claimed]" : "§7[Locked]");
+                sender.sendMessage(
+                        tag + " §b" + def.milestone() + " Referrals §7- §f" + def.name()
+                );
+            }
+        }
+
+        sender.sendMessage("§8§m--------------------------------");
         return true;
     }
 
-    org.bukkit.OfflinePlayer target;
-
-    if (args.length == 1) {
+    private boolean handleClaim(CommandSender sender) {
         if (!(sender instanceof Player player)) {
-            sender.sendMessage(
-                    "§cConsole usage: /kzrewards refer <player>"
-            );
+            sender.sendMessage("§cOnly players can claim queued rewards.");
             return true;
         }
 
-        target = player;
-    } else {
-        String targetName = args[1];
+        int queued = dailyPlaytimeRewards.getQueuedRewardCount(player.getUniqueId());
+        if (queued <= 0) {
+            sender.sendMessage("§7You have no queued rewards waiting to be claimed.");
+            return true;
+        }
 
+        dailyPlaytimeRewards.deliverQueuedRewards(player);
+        sender.sendMessage("§aDelivering §f" + queued + " §aqueued reward(s)...");
+        return true;
+    }
+
+    private boolean handleReload(CommandSender sender) {
+        if (!sender.hasPermission(ADMIN_PERMISSION)) {
+            sender.sendMessage("§cYou don't have permission to reload KzRewards.");
+            return true;
+        }
+
+        dailyPlaytimeRewards.reload();
+        RewardConfig rewardConfig = dailyPlaytimeRewards.getRewardConfig();
+        sender.sendMessage(
+                "§aReloaded KzRewards config and rewards.yml (§f"
+                        + rewardConfig.getStreakRewards().size() + " streak§a, §f"
+                        + rewardConfig.getReferralRewards().size() + " referral§a milestones)."
+        );
+        return true;
+    }
+    // --------------------------------------------------
+    // REFERRALS
+    // --------------------------------------------------
+
+    private boolean handleRefer(CommandSender sender, String[] args) {
+        if (args.length > 2) {
+            sender.sendMessage("§cUsage: /kzrewards refer [player]");
+            return true;
+        }
+
+        if (args.length == 1) {
+            if (!(sender instanceof Player player)) {
+                sender.sendMessage(
+                        "§cConsole usage: /kzrewards refer <player>"
+                );
+                return true;
+            }
+
+            sendReferralProgress(sender, player, player.getName());
+            return true;
+        }
+
+        String targetName = args[1];
         Player online = Bukkit.getPlayerExact(targetName);
 
         if (online != null) {
-            target = online;
-        } else {
-            target = Bukkit.getOfflinePlayer(targetName);
+            sendReferralProgress(sender, online, targetName);
+            return true;
         }
-    }
 
-    Plugin placeholderPlugin =
-            Bukkit.getPluginManager().getPlugin("PlaceholderAPI");
+        org.bukkit.OfflinePlayer cached =
+                Bukkit.getOfflinePlayerIfCached(targetName);
 
-    if (placeholderPlugin == null || !placeholderPlugin.isEnabled()) {
-        sender.sendMessage(
-                "§cPlaceholderAPI is unavailable, so referral counts "
-                        + "cannot be retrieved."
-        );
+        if (cached != null) {
+            sendReferralProgress(sender, cached, targetName);
+            return true;
+        }
+
+        // Resolve uncached profiles off the tick thread.
+        plugin.getServer().getAsyncScheduler().runNow(plugin, task -> {
+            org.bukkit.OfflinePlayer resolved =
+                    Bukkit.getOfflinePlayer(targetName);
+
+            runOnSenderThread(
+                    sender,
+                    () -> sendReferralProgress(sender, resolved, targetName)
+            );
+        });
+
         return true;
     }
 
-    try {
-        Class<?> placeholderAPI = Class.forName(
-                "me.clip.placeholderapi.PlaceholderAPI"
-        );
+    private void sendReferralProgress(
+            CommandSender sender,
+            org.bukkit.OfflinePlayer target,
+            String fallbackName
+    ) {
+        int referrals = -1;
 
-        java.lang.reflect.Method method = placeholderAPI.getMethod(
-                "setPlaceholders",
-                org.bukkit.OfflinePlayer.class,
-                String.class
-        );
+        Plugin referralsPlugin = Bukkit.getPluginManager().getPlugin("KibbelsReferals");
+        if (referralsPlugin instanceof KibbelsReferalsPlugin kibbelsReferals
+                && referralsPlugin.isEnabled()) {
+            referrals = kibbelsReferals.getTotalReferrals(target.getUniqueId());
+        } else {
+            Plugin placeholderPlugin =
+                    Bukkit.getPluginManager().getPlugin("PlaceholderAPI");
 
-        String result = (String) method.invoke(
-                null,
-                target,
-                "%vouch_referrals%"
-        );
+            if (placeholderPlugin == null || !placeholderPlugin.isEnabled()) {
+                sender.sendMessage(
+                        "§cKibbelsReferals is unavailable, so referral counts "
+                                + "cannot be retrieved."
+                );
+                return;
+            }
 
-        if (result == null
-                || result.isBlank()
-                || result.equalsIgnoreCase("%vouch_referrals%")) {
-            sender.sendMessage(
-                    "§cThe RallyRefer referral placeholder is unavailable."
-            );
-            return true;
+            try {
+                Class<?> placeholderAPI = Class.forName(
+                        "me.clip.placeholderapi.PlaceholderAPI"
+                );
+
+                java.lang.reflect.Method method = placeholderAPI.getMethod(
+                        "setPlaceholders",
+                        org.bukkit.OfflinePlayer.class,
+                        String.class
+                );
+
+                String result = (String) method.invoke(
+                        null,
+                        target,
+                        "%kibbelsreferals_referrals%"
+                );
+
+                if (result == null
+                        || result.isBlank()
+                        || result.equalsIgnoreCase("%kibbelsreferals_referrals%")) {
+                    sender.sendMessage(
+                            "§cThe KibbelsReferals referral placeholder is unavailable."
+                    );
+                    return;
+                }
+
+                try {
+                    referrals = Integer.parseInt(result.trim());
+                } catch (NumberFormatException exception) {
+                    sender.sendMessage(
+                            "§cCould not read the referral count. Returned value: "
+                                    + result
+                    );
+                    return;
+                }
+            } catch (ReflectiveOperationException exception) {
+                plugin.getLogger().warning(
+                        "Could not retrieve referral count from PlaceholderAPI: "
+                                + exception.getMessage()
+                );
+
+                sender.sendMessage(
+                        "§cUnable to retrieve referrals. Check the server console."
+                );
+                return;
+            }
         }
 
-        int referrals;
-
-        try {
-            referrals = Integer.parseInt(result.trim());
-        } catch (NumberFormatException exception) {
-            sender.sendMessage(
-                    "§cCould not read the referral count. Returned value: "
-                            + result
-            );
-            return true;
-        }
-
-        int required = Math.max(
-                1,
-                plugin.getConfig().getInt(
-                        "referrals.required-qualified-referrals",
-                        10
-                )
-        );
+        RewardConfig rewardConfig = dailyPlaytimeRewards.getRewardConfig();
+        Set<Integer> claimed = dailyPlaytimeRewards.getClaimedReferralMilestones(target.getUniqueId());
+        RewardDefinition nextRef = rewardConfig.getNextReferralReward(referrals, claimed);
 
         String targetName = target.getName();
 
         if (targetName == null || targetName.isBlank()) {
-            targetName = args.length > 1 ? args[1] : "You";
+            targetName = (fallbackName != null && !fallbackName.isBlank())
+                    ? fallbackName
+                    : "You";
         }
 
         sender.sendMessage("§8§m--------------------------------");
         sender.sendMessage("§b§lKzRewards §7» §fReferral Progress");
         sender.sendMessage("§7Player: §f" + targetName);
-        sender.sendMessage(
-                "§7Qualified referrals: §b" + referrals
-                        + "§7/§b" + required
-        );
-        sender.sendMessage(
-                referrals >= required
-                        ? "§aMilestone reached!"
-                        : "§7More referrals needed: §e"
-                                + (required - referrals)
-        );
+        if (nextRef != null) {
+            sender.sendMessage(
+                    "§7Qualified referrals: §b" + referrals
+                            + "§7/§b" + nextRef.milestone()
+                            + " §7(§f" + nextRef.name() + "§7)"
+            );
+            sender.sendMessage(
+                    referrals >= nextRef.milestone()
+                            ? "§aMilestone reached!"
+                            : "§7More referrals needed: §e"
+                                    + Math.max(0, nextRef.milestone() - referrals)
+            );
+        } else {
+            sender.sendMessage("§7Qualified referrals: §b" + referrals);
+            sender.sendMessage("§aAll configured referral milestones claimed!");
+        }
         sender.sendMessage("§8§m--------------------------------");
-
-    } catch (ReflectiveOperationException exception) {
-        plugin.getLogger().warning(
-                "Could not retrieve referral count from PlaceholderAPI: "
-                        + exception.getMessage()
-        );
-
-        sender.sendMessage(
-                "§cUnable to retrieve referrals. Check the server console."
-        );
     }
 
-    return true;
-}
+    private void runOnSenderThread(CommandSender sender, Runnable action) {
+        if (sender instanceof Player player) {
+            player.getScheduler().run(plugin, task -> action.run(), () -> {});
+            return;
+        }
+
+        plugin.getServer().getGlobalRegionScheduler().execute(plugin, action);
+    }
     // --------------------------------------------------
     // PENDING REWARD CLAIMS
     // --------------------------------------------------
@@ -533,9 +694,12 @@ private boolean handleRefer(CommandSender sender, String[] args) {
             suggestions.add("version");
             suggestions.add("status");
             suggestions.add("streak");
+            suggestions.add("rewards");
+            suggestions.add("claim");
             suggestions.add("refer");
 
             if (sender.hasPermission(ADMIN_PERMISSION)) {
+                suggestions.add("reload");
                 suggestions.add("debugtime");
                 suggestions.add("pending");
             }
@@ -606,10 +770,7 @@ private boolean handleRefer(CommandSender sender, String[] args) {
     }
 
     private int getDailyRequirementMinutes() {
-        return plugin.getConfig().getInt(
-                "login-streak.required-active-minutes-per-day",
-                10
-        );
+        return (int) Math.max(1L, dailyPlaytimeRewards.getDailyRequirementSeconds() / 60L);
     }
 
     private String formatTime(long seconds) {

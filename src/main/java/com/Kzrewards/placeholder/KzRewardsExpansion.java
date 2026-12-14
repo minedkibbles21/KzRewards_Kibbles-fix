@@ -3,6 +3,7 @@ package com.kzrewards.placeholder;
 
 import com.kzrewards.DailyPlaytimeRewards;
 import com.kzrewards.KzRewardsPlugin;
+import com.kzrewards.model.RewardDefinition;
 import me.clip.placeholderapi.expansion.PlaceholderExpansion;
 import org.bukkit.OfflinePlayer;
 import org.jetbrains.annotations.NotNull;
@@ -32,7 +33,7 @@ public class KzRewardsExpansion extends PlaceholderExpansion {
 
     @Override
     public @NotNull String getVersion() {
-        return plugin.getDescription().getVersion();
+        return plugin.getPluginMeta().getVersion();
     }
 
     @Override
@@ -60,6 +61,28 @@ public String onRequest(OfflinePlayer player, @NotNull String params) {
 
         case "referral_keys" ->
                 String.valueOf(rewards.getReferralSeasonalKeys(uuid));
+
+        case "cycle_target" ->
+                String.valueOf(rewards.getRewardTarget());
+
+        case "next_reward_day" -> {
+            RewardDefinition next = rewards.getNextStreakReward(uuid);
+            yield next == null ? "0" : String.valueOf(next.milestone());
+        }
+
+        case "days_until_reward" -> {
+            RewardDefinition next = rewards.getNextStreakReward(uuid);
+            if (next == null) {
+                yield "0";
+            }
+            int streak = rewards.getCurrentStreakIncludingToday(uuid);
+            yield String.valueOf(Math.max(0, next.milestone() - streak));
+        }
+
+        case "next_reward_name" -> {
+            RewardDefinition next = rewards.getNextStreakReward(uuid);
+            yield next == null ? "None" : next.name();
+        }
 
         default -> null;
     };
