@@ -33,6 +33,12 @@ repositories {
 dependencies {
     compileOnly 'io.canvasmc.canvas:canvas-api:26.3.build.+'
     compileOnly 'me.clip:placeholderapi:2.11.6'
+    compileOnly 'com.zaxxer:HikariCP:7.1.0'
+    compileOnly 'org.xerial:sqlite-jdbc:3.55.0.0'
+    compileOnly 'com.mysql:mysql-connector-j:26.10.0'
+    compileOnly 'org.mariadb.jdbc:mariadb-java-client:4.0.0'
+    compileOnly 'org.postgresql:postgresql:42.7.15'
+    compileOnly 'com.clickhouse:clickhouse-jdbc:0.11.3'
     compileOnly fileTree('../KzDaily_Kibbles-fix/build/libs') { include '*.jar' }
     compileOnly fileTree('../KibbelsReferals/build/libs') { include '*.jar' }
 }
